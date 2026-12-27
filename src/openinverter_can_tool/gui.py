@@ -8,6 +8,7 @@ import json
 import os
 import threading
 import tkinter as tk
+from importlib import resources
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import List, Optional
@@ -59,6 +60,8 @@ class OICGui:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title("OpenInverter CAN Tool")
+        self._icon_image: Optional[tk.PhotoImage] = None
+        self._set_window_icon()
 
         # Settings
         self.network = canopen.Network()
@@ -99,6 +102,21 @@ class OICGui:
         self.status_bar = ttk.Label(
             root, textvariable=self.status_var, relief=tk.SUNKEN)
         self.status_bar.pack(side=tk.BOTTOM, fill=tk.X)
+
+    def _set_window_icon(self) -> None:
+        """Load and apply the bundled PNG application icon."""
+        if not __package__:
+            return
+        try:
+            icon_resource = resources.files(__package__).joinpath(
+                "assets", "oic-gui.png"
+            )
+            if icon_resource.is_file():
+                with resources.as_file(icon_resource) as icon_path:
+                    self._icon_image = tk.PhotoImage(file=str(icon_path))
+                    self.root.iconphoto(True, self._icon_image)
+        except (OSError, tk.TclError):
+            pass
 
     def init_connection_tab(self):
         # Connection settings
@@ -915,7 +933,7 @@ class OICGui:
 
 
 def main():
-    root = tk.Tk()
+    root = tk.Tk(className="oic-gui")
     app = OICGui(root)
     root.protocol("WM_DELETE_WINDOW", app.on_closing)
     root.mainloop()
