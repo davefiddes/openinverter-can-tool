@@ -15,12 +15,16 @@ The GUI provides access to all major functionality of the CLI tool through a tab
 
 ### Parameters Tab
 
-- View all device parameters in a tree view with current values, units, and ranges
-- Read individual parameter values
-- Write parameter values with validation
+- View all modifiable device parameters (`isparam = true`) in a tree view with current values, units, and ranges
+- Edit parameter values inline by double-clicking a row (or pressing `Enter` / `F2`) — uses a dropdown for `value=text` parameters and a text entry for numeric parameters, saving on `Enter` or focus loss
 - Load parameters from JSON files
 - Save parameters to JSON files
 - Refresh all parameter values
+
+### Spot Values Tab
+
+- View all read-only spot values (`isparam = false`) in a dedicated tree view with current values and units
+- Refresh all spot values independently of configuration parameters
 
 ### Device Control Tab
 
@@ -49,6 +53,20 @@ The GUI provides access to all major functionality of the CLI tool through a tab
 
 - List the device's error log
 - Refresh the error log display
+
+## Mock Mode
+
+You can test the GUI without CAN hardware connected by passing `--mock`:
+
+```bash
+oic-gui --mock
+```
+
+To load a specific OpenInverter JSON parameter database into the mock node:
+
+```bash
+oic-gui --mock path/to/database.json
+```
 
 ## Usage Tips
 

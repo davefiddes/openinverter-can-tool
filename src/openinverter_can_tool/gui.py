@@ -4,6 +4,7 @@ OpenInverter CAN Tool GUI
 A graphical interface for the oic tool functionality
 """
 
+import argparse
 import json
 import os
 import threading
@@ -11,7 +12,7 @@ import tkinter as tk
 from importlib import resources
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import appdirs
 import canopen
@@ -22,6 +23,7 @@ from . import constants as oi
 from .can_upgrade import CanUpgrader, State
 from .fpfloat import fixed_to_float
 from .map_persistence import CanMessage, export_json_map, import_json_map
+from .mock_node import MockInverterServer
 from .oi_node import Direction, OpenInverterNode
 from .param_utils import ParamWriter
 from .paramdb import (import_cached_database, import_database,
@@ -41,6 +43,22 @@ CONNECTION_EXCEPTIONS = (
 # pylint: disable=missing-function-docstring
 
 
+def display_unit(item) -> str:
+    """Return unit text for display, omitting value=text lists."""
+    if item.value_descriptions or item.bit_definitions or "=" in item.unit:
+        return ""
+    return item.unit
+
+
+def get_value_choices(item) -> tuple:
+    """Return (choices, readonly) for parameters with value=text units."""
+    if item.value_descriptions:
+        return (list(item.value_descriptions.values()), True)
+    if item.bit_definitions:
+        return (list(item.bit_definitions.values()), False)
+    return ([], False)
+
+
 def require_connection(func):
     """
     Decorator to ensure the node is connected before executing a function.
@@ -57,16 +75,23 @@ def require_connection(func):
 class OICGui:
     """Main GUI class for the OpenInverter CAN Tool"""
 
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        mock_server: Optional[MockInverterServer] = None,
+    ) -> None:
         self.root = root
         self.root.title("OpenInverter CAN Tool")
         self._icon_image: Optional[tk.PhotoImage] = None
         self._set_window_icon()
 
         # Settings
+        self.mock_server = mock_server
         self.network = canopen.Network()
         self.node: Optional[OpenInverterNode] = None
         self.device_db: Optional[canopen.ObjectDictionary] = None
+        self._inline_editor: Optional[tk.Widget] = None
+        self._inline_commit: Optional[Callable[[], None]] = None
 
         # Create notebook for tabs
         self.notebook = ttk.Notebook(root)
@@ -75,6 +100,7 @@ class OICGui:
         # Create frames for each tab
         self.connection_frame = ttk.Frame(self.notebook)
         self.parameters_frame = ttk.Frame(self.notebook)
+        self.spot_values_frame = ttk.Frame(self.notebook)
         self.control_frame = ttk.Frame(self.notebook)
         self.can_mapping_frame = ttk.Frame(self.notebook)
         self.upgrade_frame = ttk.Frame(self.notebook)
@@ -83,6 +109,7 @@ class OICGui:
         # Add tabs to notebook
         self.notebook.add(self.connection_frame, text="Connection")
         self.notebook.add(self.parameters_frame, text="Parameters")
+        self.notebook.add(self.spot_values_frame, text="Spot Values")
         self.notebook.add(self.control_frame, text="Device Control")
         self.notebook.add(self.can_mapping_frame, text="CAN Mapping")
         self.notebook.add(self.upgrade_frame, text="Firmware Upgrade")
@@ -91,6 +118,7 @@ class OICGui:
         # Initialize each tab
         self.init_connection_tab()
         self.init_parameters_tab()
+        self.init_spot_values_tab()
         self.init_control_tab()
         self.init_can_mapping_tab()
         self.init_upgrade_tab()
@@ -202,8 +230,17 @@ class OICGui:
         self.param_tree.heading('range', text='Range')
 
         scrollbar = ttk.Scrollbar(
-            list_frame, orient='vertical', command=self.param_tree.yview)
+            list_frame, orient='vertical', command=self._on_param_scroll)
         self.param_tree.configure(yscrollcommand=scrollbar.set)
+
+        self.param_tree.bind('<Button-1>', self._on_param_click)
+        self.param_tree.bind('<Double-1>', self._start_inline_edit)
+        self.param_tree.bind('<Return>', self._start_inline_edit_selected)
+        self.param_tree.bind('<F2>', self._start_inline_edit_selected)
+        self.param_tree.bind('<MouseWheel>', self._close_inline_editor)
+        self.param_tree.bind('<Button-4>', self._close_inline_editor)
+        self.param_tree.bind('<Button-5>', self._close_inline_editor)
+        self.param_tree.bind('<Configure>', self._close_inline_editor)
 
         self.param_tree.pack(side='left', fill='both', expand=True)
         scrollbar.pack(side='right', fill='y')
@@ -213,35 +250,9 @@ class OICGui:
             self.parameters_frame, text="Parameter Control", padding=10)
         control_frame.pack(fill='x', padx=10, pady=5)
 
-        # Read parameter
-        ttk.Label(control_frame, text="Parameter:").grid(
-            row=0, column=0, sticky='w', padx=5, pady=2)
-        self.param_name_var = tk.StringVar()
-        self.param_name_entry = ttk.Entry(
-            control_frame, textvariable=self.param_name_var, width=20)
-        self.param_name_entry.grid(row=0, column=1, padx=5, pady=2)
-
-        ttk.Button(control_frame,
-                   text="Read",
-                   command=self.read_parameter).grid(
-            row=0, column=2, padx=5, pady=2)
-
-        # Write parameter
-        ttk.Label(control_frame, text="Value:").grid(
-            row=1, column=0, sticky='w', padx=5, pady=2)
-        self.param_value_var = tk.StringVar()
-        self.param_value_entry = ttk.Entry(
-            control_frame, textvariable=self.param_value_var, width=20)
-        self.param_value_entry.grid(row=1, column=1, padx=5, pady=2)
-
-        ttk.Button(control_frame,
-                   text="Write",
-                   command=self.write_parameter).grid(
-            row=1, column=2, padx=5, pady=2)
-
         # Refresh and dump buttons
         button_frame2 = ttk.Frame(control_frame)
-        button_frame2.grid(row=2, column=0, columnspan=3, pady=10)
+        button_frame2.pack(pady=5)
 
         ttk.Button(button_frame2, text="Refresh All",
                    command=self.refresh_parameters).pack(side='left', padx=5)
@@ -249,6 +260,186 @@ class OICGui:
                    command=self.load_parameters).pack(side='left', padx=5)
         ttk.Button(button_frame2, text="Save to File",
                    command=self.save_parameters).pack(side='left', padx=5)
+
+    def _on_param_scroll(self, *args):
+        self._close_inline_editor()
+        self.param_tree.yview(*args)
+
+    def _on_param_click(self, _event=None):
+        self._commit_active_inline_edit()
+
+    def _post_combobox(self, combo: ttk.Combobox) -> None:
+        if self._inline_editor is combo and combo.winfo_exists():
+            try:
+                self.root.tk.call('ttk::combobox::Post', combo)
+            except tk.TclError:
+                pass
+
+    def _commit_active_inline_edit(self, _event=None):
+        commit_fn = self._inline_commit
+        if commit_fn is not None:
+            commit_fn()
+
+    def _close_inline_editor(self, _event=None):
+        self._inline_commit = None
+        editor = self._inline_editor
+        if editor is not None:
+            self._inline_editor = None
+            editor.destroy()
+
+    def _start_inline_edit_selected(self, _event=None):
+        selection = self.param_tree.selection()
+        if selection:
+            self._start_inline_edit(row_id=selection[0])
+
+    def _start_inline_edit(self, event=None, row_id: Optional[str] = None):
+        self._commit_active_inline_edit()
+
+        if self.node is None or self.device_db is None:
+            return
+
+        if event is not None:
+            region = self.param_tree.identify_region(event.x, event.y)
+            if region not in ('tree', 'cell'):
+                return
+            row_id = self.param_tree.identify_row(event.y)
+
+        if not row_id:
+            return
+
+        param_name = self.param_tree.item(row_id, 'text')
+        param = self.device_db.names.get(param_name)
+        if param is None or not param.isparam:
+            return
+
+        bbox = self.param_tree.bbox(row_id, '#1')
+        if not bbox:
+            return
+
+        x, y, width, height = bbox
+        original_val = self.param_tree.set(row_id, 'value')
+        edit_var = tk.StringVar(value=original_val)
+
+        def commit(_ev=None):
+            self._commit_inline_edit(
+                row_id, param_name, edit_var.get(), original_val
+            )
+
+        choices, readonly = get_value_choices(param)
+        if choices:
+            editor: tk.Widget = ttk.Combobox(
+                self.param_tree,
+                textvariable=edit_var,
+                values=choices,
+                state='readonly' if readonly else 'normal',
+            )
+
+            def on_combo_focus_out(_ev=None):
+                def check_focus():
+                    if self._inline_editor is not editor:
+                        return
+                    focused = self.root.focus_get()
+                    focused_str = str(focused) if focused is not None else ""
+                    if (focused is editor or
+                            focused_str.startswith(str(editor)) or
+                            "popdown" in focused_str.lower()):
+                        return
+                    commit()
+
+                self.root.after(10, check_focus)
+
+            editor.bind('<<ComboboxSelected>>', commit)
+            editor.bind('<Return>', commit)
+            editor.bind('<KP_Enter>', commit)
+            editor.bind('<FocusOut>', on_combo_focus_out)
+            editor.bind('<Escape>', self._close_inline_editor)
+        else:
+            editor = ttk.Entry(self.param_tree, textvariable=edit_var)
+            editor.select_range(0, tk.END)
+            editor.icursor(tk.END)
+            editor.bind('<Return>', commit)
+            editor.bind('<KP_Enter>', commit)
+            editor.bind('<FocusOut>', commit)
+            editor.bind('<Escape>', self._close_inline_editor)
+
+        editor.place(x=x, y=y, width=width, height=height)
+        editor.focus_set()
+        self._inline_editor = editor
+        self._inline_commit = commit
+        if isinstance(editor, ttk.Combobox):
+            self.root.after_idle(lambda: self._post_combobox(editor))
+
+    def _commit_inline_edit(
+        self,
+        row_id: str,
+        param_name: str,
+        new_value: str,
+        original_value: str,
+    ) -> None:
+        if self._inline_editor is None:
+            return
+        self._close_inline_editor()
+
+        if self.node is None or self.device_db is None:
+            return
+
+        new_value = new_value.strip()
+        if not new_value or new_value == original_value:
+            return
+
+        errors: List[str] = []
+
+        def log_error(message: str) -> None:
+            errors.append(message)
+            self.log_output(message)
+
+        try:
+            writer = ParamWriter(self.node, self.device_db, log_error)
+            writer.write(param_name, new_value)
+            if errors:
+                messagebox.showerror("Invalid Value", errors[-1])
+                return
+
+            param = self.device_db.names[param_name]
+            updated = value_to_str(
+                param, fixed_to_float(self.node.sdo[param_name].raw)
+            )
+            self.param_tree.set(row_id, 'value', updated)
+            self.log_output(f"Written {param_name} = {updated}")
+
+        except CONNECTION_EXCEPTIONS as e:
+            messagebox.showerror("Error", f"Failed to write parameter: {e}")
+
+    def init_spot_values_tab(self):
+        # Spot values list (read-only values where isparam is False)
+        list_frame = ttk.LabelFrame(
+            self.spot_values_frame, text="Spot Values", padding=10)
+        list_frame.pack(fill='both', expand=True, padx=10, pady=5)
+
+        # Treeview for spot values
+        self.spot_tree = ttk.Treeview(
+            list_frame, columns=('value', 'unit'), show='tree headings')
+        self.spot_tree.heading('#0', text='Spot Value')
+        self.spot_tree.heading('value', text='Value')
+        self.spot_tree.heading('unit', text='Unit')
+
+        scrollbar = ttk.Scrollbar(
+            list_frame, orient='vertical', command=self.spot_tree.yview)
+        self.spot_tree.configure(yscrollcommand=scrollbar.set)
+
+        self.spot_tree.pack(side='left', fill='both', expand=True)
+        scrollbar.pack(side='right', fill='y')
+
+        # Spot value control frame
+        control_frame = ttk.LabelFrame(
+            self.spot_values_frame, text="Spot Value Control", padding=10)
+        control_frame.pack(fill='x', padx=10, pady=5)
+
+        button_frame = ttk.Frame(control_frame)
+        button_frame.pack(pady=5)
+
+        ttk.Button(button_frame, text="Refresh All",
+                   command=self.refresh_spot_values).pack(side='left', padx=5)
 
     def init_control_tab(self):
         # Device commands
@@ -428,30 +619,40 @@ class OICGui:
             timeout = float(self.timeout_var.get())
             database_path = self.database_var.get() or None
 
-            # Connect to CAN
-            self.network.connect(context=context)
-            self.network.check()
-
-            # Load database
-            if database_path:
-                self.device_db = import_database(Path(database_path))
-            else:
-                self.device_db = import_cached_database(
-                    self.network,
-                    node_id,
-                    Path(appdirs.user_cache_dir(oi.APPNAME, oi.APPAUTHOR)),
-                    timeout
+            # Connect to CAN (or in-process mock virtual bus)
+            if self.mock_server is not None:
+                node_id = self.mock_server.node_id
+                self.network.connect(
+                    self.mock_server.channel, interface="virtual"
                 )
+                self.device_db = self.mock_server.database
+                status_label = f"Connected to mock node {node_id}"
+            else:
+                self.network.connect(context=context)
+                self.network.check()
+
+                # Load database
+                if database_path:
+                    self.device_db = import_database(Path(database_path))
+                else:
+                    self.device_db = import_cached_database(
+                        self.network,
+                        node_id,
+                        Path(appdirs.user_cache_dir(oi.APPNAME, oi.APPAUTHOR)),
+                        timeout
+                    )
+                status_label = f"Connected to node {node_id}"
 
             self.node = OpenInverterNode(self.network, node_id, self.device_db)
             self.node.sdo.RESPONSE_TIMEOUT = timeout
 
-            self.status_var.set(f"Connected to node {node_id}")
+            self.status_var.set(status_label)
             self.connect_btn.config(state='disabled')
             self.disconnect_btn.config(state='normal')
 
-            self.log_output(f"Connected to node {node_id}")
+            self.log_output(status_label)
             self.refresh_parameters()
+            self.refresh_spot_values()
             self.refresh_error_log()
 
         except CONNECTION_EXCEPTIONS as e:
@@ -472,7 +673,9 @@ class OICGui:
             self.connect_btn.config(state='normal')
             self.disconnect_btn.config(state='disabled')
 
+            self._close_inline_editor()
             self.param_tree.delete(*self.param_tree.get_children())
+            self.spot_tree.delete(*self.spot_tree.get_children())
             self.error_tree.delete(*self.error_tree.get_children())
             self.log_output("Disconnected")
 
@@ -487,6 +690,9 @@ class OICGui:
             self.network.disconnect()
         except CanOperationError:
             pass
+
+        if self.mock_server is not None:
+            self.mock_server.disconnect()
 
         self.root.destroy()
 
@@ -525,32 +731,64 @@ class OICGui:
     @require_connection
     def refresh_parameters(self):
         try:
+            self._close_inline_editor()
             self.param_tree.delete(*self.param_tree.get_children())
 
             for item in self.device_db.names.values():
+                if not item.isparam:
+                    continue
+
+                unit_str = display_unit(item)
                 try:
                     value_str = value_to_str(
                         item, fixed_to_float(self.node.sdo[item.name].raw))
 
                     range_str = ""
-                    if (item.isparam and item.min is not None and
-                            item.max is not None):
+                    if item.min is not None and item.max is not None:
                         range_str = f"{fixed_to_float(item.min):g} - " + \
                             f"{fixed_to_float(item.max):g}"
 
                     self.param_tree.insert(
                         '', 'end', text=item.name,
-                        values=(value_str, item.unit, range_str))
+                        values=(value_str, unit_str, range_str))
 
                 except CONNECTION_EXCEPTIONS as e:
                     self.param_tree.insert(
                         '', 'end', text=item.name,
-                        values=(f"Error: {e}", item.unit, ""))
+                        values=(f"Error: {e}", unit_str, ""))
 
             self.log_output("Parameters refreshed")
 
         except CONNECTION_EXCEPTIONS as e:
             self.log_output(f"Failed to refresh parameters: {e}")
+
+    @require_connection
+    def refresh_spot_values(self):
+        try:
+            self.spot_tree.delete(*self.spot_tree.get_children())
+
+            for item in self.device_db.names.values():
+                if item.isparam:
+                    continue
+
+                unit_str = display_unit(item)
+                try:
+                    value_str = value_to_str(
+                        item, fixed_to_float(self.node.sdo[item.name].raw))
+
+                    self.spot_tree.insert(
+                        '', 'end', text=item.name,
+                        values=(value_str, unit_str))
+
+                except CONNECTION_EXCEPTIONS as e:
+                    self.spot_tree.insert(
+                        '', 'end', text=item.name,
+                        values=(f"Error: {e}", unit_str))
+
+            self.log_output("Spot values refreshed")
+
+        except CONNECTION_EXCEPTIONS as e:
+            self.log_output(f"Failed to refresh spot values: {e}")
 
     @require_connection
     def refresh_error_log(self):
@@ -576,50 +814,6 @@ class OICGui:
                                        values=("", "(not supported)"))
             else:
                 self.log_output(f"Failed to refresh error log: {e}")
-
-    @require_connection
-    def read_parameter(self):
-
-        param_name = self.param_name_var.get()
-        if not param_name:
-            messagebox.showerror("Error", "Please enter parameter name")
-            return
-
-        try:
-            if param_name in self.device_db.names:
-                param = self.device_db.names[param_name]
-                value = fixed_to_float(self.node.sdo[param_name].raw)
-
-                value_str = value_to_str(param, value)
-
-                self.log_output(
-                    f"{param_name}: {value_str}({value}) [{param.unit}]")
-                self.param_value_var.set(value_str)
-            else:
-                messagebox.showerror(
-                    "Error", f"Unknown parameter: {param_name}")
-
-        except CONNECTION_EXCEPTIONS as e:
-            messagebox.showerror("Error", f"Failed to read parameter: {e}")
-
-    @require_connection
-    def write_parameter(self):
-        param_name = self.param_name_var.get()
-        param_value = self.param_value_var.get()
-
-        if not param_name or not param_value:
-            messagebox.showerror(
-                "Error", "Please enter parameter name and value")
-            return
-
-        try:
-            assert self.node
-            writer = ParamWriter(self.node, self.device_db, self.log_output)
-            writer.write(param_name, param_value)
-            self.log_output(f"Written {param_name} = {param_value}")
-
-        except CONNECTION_EXCEPTIONS as e:
-            messagebox.showerror("Error", f"Failed to write parameter: {e}")
 
     @require_connection
     def load_parameters(self):
@@ -933,8 +1127,31 @@ class OICGui:
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="OpenInverter CAN Tool GUI"
+    )
+    parser.add_argument(
+        "--mock",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="DB_JSON",
+        help=(
+            "Run against an in-process mock OpenInverter node, optionally "
+            "loading parameters from DB_JSON"
+        ),
+    )
+    args = parser.parse_args()
+
+    mock_server = None
+    if args.mock is not None:
+        db_path = Path(args.mock) if args.mock else None
+        mock_server = MockInverterServer(database_path=db_path)
+
     root = tk.Tk(className="oic-gui")
-    app = OICGui(root)
+    app = OICGui(root, mock_server=mock_server)
+    if mock_server is not None:
+        app.connect()
     root.protocol("WM_DELETE_WINDOW", app.on_closing)
     root.mainloop()
 
