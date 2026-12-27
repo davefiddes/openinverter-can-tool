@@ -16,7 +16,7 @@ from typing import Callable, List, Optional
 
 import appdirs
 import canopen
-from can.exceptions import CanOperationError
+from can.exceptions import CanError, CanOperationError
 from canopen import SdoAbortedError, SdoCommunicationError
 
 from . import constants as oi
@@ -35,7 +35,7 @@ from .scanner import scan_network
 CONNECTION_EXCEPTIONS = (
     SdoAbortedError,
     SdoCommunicationError,
-    CanOperationError,
+    CanError,
     OSError)
 
 # Disable docstring warnings as it would make the OICGui too verbose
@@ -268,6 +268,15 @@ class OICGui:
     def _on_param_click(self, _event=None):
         self._commit_active_inline_edit()
 
+    def _is_combobox_popdown_open(self, combo: ttk.Combobox) -> bool:
+        try:
+            popdown = self.root.tk.call(
+                'ttk::combobox::PopdownWindow', combo
+            )
+            return bool(int(self.root.tk.call('winfo', 'ismapped', popdown)))
+        except tk.TclError:
+            return False
+
     def _post_combobox(self, combo: ttk.Combobox) -> None:
         if self._inline_editor is combo and combo.winfo_exists():
             try:
@@ -337,6 +346,8 @@ class OICGui:
             def on_combo_focus_out(_ev=None):
                 def check_focus():
                     if self._inline_editor is not editor:
+                        return
+                    if self._is_combobox_popdown_open(editor):
                         return
                     focused = self.root.focus_get()
                     focused_str = str(focused) if focused is not None else ""
@@ -656,6 +667,12 @@ class OICGui:
             self.refresh_error_log()
 
         except CONNECTION_EXCEPTIONS as e:
+            self.node = None
+            self.device_db = None
+            try:
+                self.network.disconnect()
+            except CanError:
+                pass
             messagebox.showerror("Connection Error", str(e))
             self.log_output(f"Connection failed: {e}")
 

@@ -2,6 +2,7 @@
 In-process mock OpenInverter CANopen node for testing the GUI without hardware.
 """
 
+import json
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -166,9 +167,13 @@ class MockInverterServer:
     ) -> None:
         self.node_id = node_id
         self.channel = channel
+        raw_json: Dict[str, dict] = {}
         if database_path is not None:
+            with open(database_path, encoding="utf-8") as file:
+                raw_json = json.load(file)
             self.database = import_database(database_path)
         else:
+            raw_json = DEFAULT_MOCK_DB
             self.database = import_database_json(DEFAULT_MOCK_DB)
 
         self.network = canopen.Network()
@@ -181,6 +186,15 @@ class MockInverterServer:
         for item in self.database.names.values():
             if not isinstance(item, OIVariable):
                 continue
+            entry = raw_json.get(item.name, {})
+            if "value" in entry:
+                try:
+                    self.local_node.sdo[item.name].raw = fixed_from_float(
+                        float(entry["value"])
+                    )
+                    continue
+                except (TypeError, ValueError):
+                    pass
             if item.isparam and item.default is not None:
                 self.local_node.sdo[item.name].raw = item.default
             else:
