@@ -37,10 +37,10 @@ BU_: tx
 
 
 BO_ 2147483939 tx_msg1: 8 tx
- SG_ param1 : 24|8@1- (-1,0) [0|100.0] "km / h" Vector__XXX
+ SG_ param1 : 24|8@1- (-1,0) [0.0|100.0] "km / h" Vector__XXX
 
 BO_ 2452903544 tx_msg2: 8 tx
- SG_ param1 : 24|8@1- (-1,0) [0|100.0] "km / h" Vector__XXX
+ SG_ param1 : 24|8@1- (-1,0) [0.0|100.0] "km / h" Vector__XXX
 
 
 

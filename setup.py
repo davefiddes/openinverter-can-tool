@@ -74,8 +74,10 @@ setup(
         ],
     },
 
-    # No data files are expected within the package
-    package_data={},
+    # Bundle GUI icon assets within the package
+    package_data={
+        "openinverter_can_tool": ["assets/*.png"],
+    },
 
     # Pull in all our documentation
     data_files=[("docs",
