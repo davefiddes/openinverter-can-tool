@@ -20,6 +20,9 @@ from can.exceptions import CanError, CanOperationError
 from canopen import SdoAbortedError, SdoCommunicationError
 
 from . import constants as oi
+from .can_devices import (
+    CanDeviceOption, DEFAULT_BITRATES, discover_can_devices
+)
 from .can_upgrade import CanUpgrader, State
 from .fpfloat import fixed_to_float
 from .map_persistence import CanMessage, export_json_map, import_json_map
@@ -87,6 +90,7 @@ class OICGui:
 
         # Settings
         self.mock_server = mock_server
+        self.can_devices: List[CanDeviceOption] = []
         self.network = canopen.Network()
         self.node: Optional[OpenInverterNode] = None
         self.device_db: Optional[canopen.ObjectDictionary] = None
@@ -152,45 +156,78 @@ class OICGui:
             self.connection_frame, text="Connection Settings", padding=10)
         connection_group.pack(fill='x', padx=10, pady=5)
 
+        # CAN Device selector
+        ttk.Label(connection_group, text="CAN Device:").grid(
+            row=0, column=0, sticky='w', padx=5, pady=2)
+        self.device_var = tk.StringVar()
+        self.device_combo = ttk.Combobox(
+            connection_group,
+            textvariable=self.device_var,
+            state='readonly',
+            width=40,
+        )
+        self.device_combo.grid(row=0, column=1, sticky='ew', padx=5, pady=2)
+        self.device_combo.bind(
+            '<<ComboboxSelected>>', self._on_device_selected
+        )
+        self.refresh_devices_btn = ttk.Button(
+            connection_group,
+            text="Refresh",
+            command=self.refresh_can_devices,
+        )
+        self.refresh_devices_btn.grid(row=0, column=2, padx=5, pady=2)
+
+        # Bitrate (for direct SLCAN / hardware device selections)
+        ttk.Label(connection_group, text="Bitrate:").grid(
+            row=1, column=0, sticky='w', padx=5, pady=2)
+        self.bitrate_var = tk.StringVar(value="500000")
+        self.bitrate_combo = ttk.Combobox(
+            connection_group,
+            textvariable=self.bitrate_var,
+            values=list(DEFAULT_BITRATES),
+            width=12,
+        )
+        self.bitrate_combo.grid(row=1, column=1, sticky='w', padx=5, pady=2)
+
         # CAN Context
         ttk.Label(connection_group, text="CAN Context:").grid(
-            row=0, column=0, sticky='w', padx=5, pady=2)
+            row=2, column=0, sticky='w', padx=5, pady=2)
         self.context_var = tk.StringVar()
         self.context_entry = ttk.Entry(
             connection_group, textvariable=self.context_var, width=30)
-        self.context_entry.grid(row=0, column=1, padx=5, pady=2)
+        self.context_entry.grid(row=2, column=1, sticky='w', padx=5, pady=2)
 
         # Node ID
         ttk.Label(connection_group, text="Node ID:").grid(
-            row=1, column=0, sticky='w', padx=5, pady=2)
+            row=3, column=0, sticky='w', padx=5, pady=2)
         self.node_id_var = tk.StringVar(value="1")
         self.node_id_entry = ttk.Entry(
             connection_group, textvariable=self.node_id_var, width=10)
-        self.node_id_entry.grid(row=1, column=1, sticky='w', padx=5, pady=2)
+        self.node_id_entry.grid(row=3, column=1, sticky='w', padx=5, pady=2)
 
         # Timeout
         ttk.Label(connection_group, text="Timeout (s):").grid(
-            row=2, column=0, sticky='w', padx=5, pady=2)
+            row=4, column=0, sticky='w', padx=5, pady=2)
         self.timeout_var = tk.StringVar(value="1.0")
         self.timeout_entry = ttk.Entry(
             connection_group, textvariable=self.timeout_var, width=10)
-        self.timeout_entry.grid(row=2, column=1, sticky='w', padx=5, pady=2)
+        self.timeout_entry.grid(row=4, column=1, sticky='w', padx=5, pady=2)
 
         # Database path
         ttk.Label(connection_group, text="Database:").grid(
-            row=3, column=0, sticky='w', padx=5, pady=2)
+            row=5, column=0, sticky='w', padx=5, pady=2)
         self.database_var = tk.StringVar()
         self.database_entry = ttk.Entry(
             connection_group, textvariable=self.database_var, width=40)
-        self.database_entry.grid(row=3, column=1, padx=5, pady=2)
+        self.database_entry.grid(row=5, column=1, padx=5, pady=2)
         ttk.Button(connection_group,
                    text="Browse",
                    command=self.browse_database).grid(
-            row=3, column=2, padx=5, pady=2)
+            row=5, column=2, padx=5, pady=2)
 
         # Connect/Disconnect buttons
         button_frame = ttk.Frame(connection_group)
-        button_frame.grid(row=4, column=0, columnspan=3, pady=10)
+        button_frame.grid(row=6, column=0, columnspan=3, pady=10)
 
         self.connect_btn = ttk.Button(
             button_frame, text="Connect", command=self.connect)
@@ -214,6 +251,89 @@ class OICGui:
 
         self.output_text = scrolledtext.ScrolledText(output_group, height=10)
         self.output_text.pack(fill='both', expand=True)
+
+        self.refresh_can_devices(log=False)
+
+    def refresh_can_devices(self, log: bool = True) -> None:
+        previous_label = self.device_var.get()
+        if self.mock_server is not None:
+            self.can_devices = [
+                CanDeviceOption(
+                    label=(
+                        f"virtual: {self.mock_server.channel} (Mock Node)"
+                    ),
+                    interface="virtual",
+                    channel=self.mock_server.channel,
+                )
+            ]
+        else:
+            self.can_devices = discover_can_devices()
+
+        labels = [dev.label for dev in self.can_devices]
+        self.device_combo.configure(values=labels)
+
+        if previous_label in labels:
+            self.device_var.set(previous_label)
+        elif labels:
+            self.device_var.set(labels[0])
+
+        self._on_device_selected()
+        if log:
+            hw_count = sum(
+                1 for d in self.can_devices if d.interface is not None
+            )
+            self.log_output(f"Found {hw_count} CAN device(s)")
+
+    def _get_selected_can_device(self) -> Optional[CanDeviceOption]:
+        selected_label = self.device_var.get()
+        for dev in self.can_devices:
+            if dev.label == selected_label:
+                return dev
+        return None
+
+    def _on_device_selected(self, _event=None) -> None:
+        if self.node is not None:
+            return
+        dev = self._get_selected_can_device()
+        if dev is None or dev.interface is None:
+            self.bitrate_combo.configure(state='disabled')
+            if dev is not None and dev.context is not None:
+                self.context_var.set(dev.context)
+                self.context_entry.configure(state='disabled')
+            else:
+                self.context_entry.configure(state='normal')
+        else:
+            self.context_entry.configure(state='disabled')
+            if dev.interface in ('socketcan', 'virtual'):
+                self.bitrate_combo.configure(state='disabled')
+            else:
+                self.bitrate_combo.configure(state='normal')
+                if dev.bitrate is not None and not self.bitrate_var.get():
+                    self.bitrate_var.set(str(dev.bitrate))
+
+    def _get_can_connect_kwargs(self) -> dict:
+        if self.mock_server is not None:
+            return {
+                "channel": self.mock_server.channel,
+                "interface": "virtual",
+            }
+        dev = self._get_selected_can_device()
+        if dev is not None and dev.interface is not None:
+            kwargs: dict = {
+                "interface": dev.interface,
+                "channel": dev.channel,
+            }
+            if dev.interface != "socketcan":
+                bitrate_text = self.bitrate_var.get().strip()
+                if bitrate_text:
+                    kwargs["bitrate"] = int(bitrate_text)
+            return kwargs
+
+        if dev is not None and dev.context is not None:
+            context: Optional[str] = dev.context
+        else:
+            context = self.context_var.get().strip() or None
+        return {"context": context}
 
     def init_parameters_tab(self):
         # Parameter list
@@ -625,21 +745,19 @@ class OICGui:
         assert self.device_db is None
 
         try:
-            context = self.context_var.get() or None
             node_id = int(self.node_id_var.get())
             timeout = float(self.timeout_var.get())
             database_path = self.database_var.get() or None
+            connect_kwargs = self._get_can_connect_kwargs()
 
             # Connect to CAN (or in-process mock virtual bus)
             if self.mock_server is not None:
                 node_id = self.mock_server.node_id
-                self.network.connect(
-                    self.mock_server.channel, interface="virtual"
-                )
+                self.network.connect(**connect_kwargs)
                 self.device_db = self.mock_server.database
                 status_label = f"Connected to mock node {node_id}"
             else:
-                self.network.connect(context=context)
+                self.network.connect(**connect_kwargs)
                 self.network.check()
 
                 # Load database
@@ -660,13 +778,17 @@ class OICGui:
             self.status_var.set(status_label)
             self.connect_btn.config(state='disabled')
             self.disconnect_btn.config(state='normal')
+            self.device_combo.configure(state='disabled')
+            self.refresh_devices_btn.configure(state='disabled')
+            self.bitrate_combo.configure(state='disabled')
+            self.context_entry.configure(state='disabled')
 
             self.log_output(status_label)
             self.refresh_parameters()
             self.refresh_spot_values()
             self.refresh_error_log()
 
-        except CONNECTION_EXCEPTIONS as e:
+        except (CONNECTION_EXCEPTIONS + (ValueError,)) as e:
             self.node = None
             self.device_db = None
             try:
@@ -689,6 +811,9 @@ class OICGui:
             self.status_var.set("Not connected")
             self.connect_btn.config(state='normal')
             self.disconnect_btn.config(state='disabled')
+            self.device_combo.configure(state='readonly')
+            self.refresh_devices_btn.configure(state='normal')
+            self._on_device_selected()
 
             self._close_inline_editor()
             self.param_tree.delete(*self.param_tree.get_children())
@@ -714,13 +839,17 @@ class OICGui:
         self.root.destroy()
 
     def scan_nodes(self):
+        try:
+            connect_kwargs = self._get_can_connect_kwargs()
+        except ValueError as e:
+            messagebox.showerror("Connection Error", str(e))
+            return
+
         def scan_thread():
             try:
-                # If we are not connected the temporarily connect
+                # If we are not connected then temporarily connect
                 if self.node is None:
-                    self.network.connect(
-                        context=self.context_var.get() or None
-                    )
+                    self.network.connect(**connect_kwargs)
 
                 self.log_output("Scanning for nodes...")
 
@@ -741,7 +870,10 @@ class OICGui:
             except CONNECTION_EXCEPTIONS as e:
                 self.log_output(f"Scan failed: {e}")
                 if self.node is None:
-                    self.network.disconnect()
+                    try:
+                        self.network.disconnect()
+                    except CanError:
+                        pass
 
         threading.Thread(target=scan_thread, daemon=True).start()
 

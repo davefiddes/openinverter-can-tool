@@ -8,6 +8,7 @@ The GUI provides access to all major functionality of the CLI tool through a tab
 
 ### Connection Tab
 
+- Select a CAN device directly (configured `~/.canrc` contexts, detected SocketCAN/hardware interfaces, or USB SLCAN serial adapters) with a **Refresh** button and **Bitrate** selector
 - Configure CAN connection settings (context, node ID, timeout)
 - Load parameter database files
 - Connect/disconnect from devices
