@@ -206,9 +206,9 @@ def transform_map_to_canopen_db(
                 signal.unit = param.unit
 
         if param.isparam:
-            if param.min:
+            if param.min is not None:
                 signal.minimum = fixed_to_float(param.min)
-            if param.max:
+            if param.max is not None:
                 signal.maximum = fixed_to_float(param.max)
 
         return signal
